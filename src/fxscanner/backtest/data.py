@@ -38,3 +38,37 @@ def load_candles(path: Path) -> list[Candle]:
             ]
     except (KeyError, ValueError) as exc:
         raise DataError(f"corrupt data file {path}: {exc}") from exc
+
+
+def find_gaps(candles: Sequence[Candle], max_gap_seconds: int) -> list[tuple[int, int]]:
+    """(last candle before, first candle after) for every hole in the series.
+
+    Weekends are about 2 days and holidays 3 to 4, so a threshold of around 5 days
+    flags genuinely missing data without tripping on normal market closures.
+    """
+    return [
+        (a.time, b.time)
+        for a, b in zip(candles, candles[1:], strict=False)
+        if b.time - a.time > max_gap_seconds
+    ]
+
+
+def split_at_gaps(candles: Sequence[Candle], max_gap_seconds: int) -> list[list[Candle]]:
+    """Cut a series into contiguous runs so no indicator ever spans missing data."""
+    segments: list[list[Candle]] = []
+    current: list[Candle] = []
+    for c in candles:
+        if current and c.time - current[-1].time > max_gap_seconds:
+            segments.append(current)
+            current = []
+        current.append(c)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def htf_for_segment(htf: Sequence[Candle], segment_end: int, max_gap_seconds: int) -> list[Candle]:
+    """The contiguous higher-timeframe run that ends at or before ``segment_end``."""
+    upto = [c for c in htf if c.time <= segment_end]
+    runs = split_at_gaps(upto, max_gap_seconds)
+    return runs[-1] if runs else []

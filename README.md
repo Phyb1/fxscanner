@@ -71,6 +71,29 @@ plus slippage (`[backtest] slippage_pips`). If one candle touches both stop and 
 stop is assumed to hit first. One trade per pair at a time. Trades are saved to
 `backtest_trades.csv`. Fewer than 50 trades is flagged as too few to conclude anything.
 
+### Research discipline (finding an edge without fooling yourself)
+
+- **Data holes** longer than `max_gap_days` are reported and each side is tested separately, so
+  trends and zones never span missing data.
+- **Locked holdout.** With `holdout_months = 12` the newest year is hidden. Develop and tune on
+  everything older. Run `fxscan backtest --offline --reveal-holdout` once, at the very end.
+  Revealing it repeatedly turns it into more tuning data, and the report warns when you do.
+- **Variant counter.** Every backtest appends to `experiments.jsonl`. The report prints how many
+  distinct rule sets you have tried; from 10 up, some will look good purely by chance.
+- **Diagnostics** show stability across halves, a bootstrap confidence interval, cost drag in R,
+  and results by stop size, session and trigger. Use them to form a hypothesis with a reason,
+  then test that one change. Do not scan every cut for the best number.
+
+### Testing one change without editing the config
+
+```
+fxscan backtest --offline --spread 1.0 --set min_stop_pips=15
+fxscan backtest --offline --spread 1.0 --set ma_filter=true
+```
+
+`--set` overrides strategy settings for that run only. Each distinct rule set counts toward the
+variant counter. `min_stop_pips` skips setups whose stop is too small to survive costs.
+
 ### Reading the report
 
 - Judge the method on 50 to 100+ trades. The report warns when there are fewer.

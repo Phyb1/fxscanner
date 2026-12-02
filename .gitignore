@@ -8,3 +8,5 @@ seen_signals.json
 .env
 data/
 backtest_trades.csv
+experiments.jsonl
+.venv/

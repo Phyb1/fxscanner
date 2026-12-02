@@ -94,6 +94,12 @@ def evaluate(
         if risk <= 0:
             note = "trigger found but the stop is invalid"
             continue
+        if risk_pips < cfg.min_stop_pips:
+            note = (
+                f"trigger found but the stop is too small ({risk_pips:.0f} pips, "
+                f"minimum {cfg.min_stop_pips:g}); costs would eat the trade"
+            )
+            continue
         if risk_pips > cfg.max_stop_pips:
             note = f"trigger found but the stop is too wide ({risk_pips:.0f} pips)"
             continue

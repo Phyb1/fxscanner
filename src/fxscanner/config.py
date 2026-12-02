@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from typing import Any
 
 from fxscanner.env import read_env
 
@@ -30,6 +32,7 @@ class StrategyConfig:
     stop_buffer_pips: float = 2.0
     rr: float = 2.0
     max_stop_pips: float = 80.0
+    min_stop_pips: float = 0.0  # skip setups whose stop is smaller; costs are fixed in pips
     pin_wick_ratio: float = 2.0
 
     def __post_init__(self) -> None:
@@ -40,6 +43,8 @@ class StrategyConfig:
             raise ConfigError("pivot_n>=1, swings>=2, min_touches>=1 required")
         if self.rr <= 0 or self.zone_atr_mult <= 0 or self.max_stop_pips <= 0:
             raise ConfigError("rr, zone_atr_mult and max_stop_pips must be positive")
+        if not 0 <= self.min_stop_pips < self.max_stop_pips:
+            raise ConfigError("min_stop_pips must be >= 0 and below max_stop_pips")
 
 
 @dataclass(frozen=True)
@@ -123,12 +128,18 @@ class BacktestConfig:
     max_hold_bars: int = 100
     data_dir: Path = Path("data")
     trades_file: Path = Path("backtest_trades.csv")
+    experiments_file: Path = Path("experiments.jsonl")
+    max_gap_days: float = 5.0  # a hole longer than this splits the data into separate runs
+    holdout_months: float = 0.0  # newest N months are hidden until --reveal-holdout
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data_dir", Path(self.data_dir))
         object.__setattr__(self, "trades_file", Path(self.trades_file))
+        object.__setattr__(self, "experiments_file", Path(self.experiments_file))
         if self.years <= 0 or self.max_hold_bars < 1 or self.slippage_pips < 0:
             raise ConfigError("backtest: years>0, max_hold_bars>=1, slippage_pips>=0 required")
+        if self.max_gap_days <= 0 or self.holdout_months < 0:
+            raise ConfigError("backtest: max_gap_days>0 and holdout_months>=0 required")
 
 
 @dataclass(frozen=True)
@@ -142,21 +153,77 @@ class AppConfig:
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
 
 
+TOP_LEVEL_KEYS = {"symbols", "state_file", "strategy", "risk", "brokers", "hub", "backtest"}
+SECTION_HINT = "each setting must sit under the [section] header it belongs to"
+
+
+def _build(cls: Any, section: str, data: dict[str, Any], **fixed: Any) -> Any:
+    """Construct a settings dataclass, naming the section and key when one is wrong."""
+    allowed = sorted({f.name for f in fields(cls)} - set(fixed))
+    unknown = sorted(set(data) - set(allowed))
+    if unknown:
+        raise ConfigError(
+            f"unknown setting {unknown[0]!r} in [{section}] ({SECTION_HINT}). "
+            f"Valid settings here: {', '.join(allowed)}"
+        )
+    return cls(**fixed, **data)
+
+
+def apply_overrides(strategy: StrategyConfig, pairs: Sequence[str]) -> StrategyConfig:
+    """Apply ``key=value`` overrides (for example from ``--set``) to the strategy settings."""
+    kinds = {f.name: str(f.type) for f in fields(StrategyConfig)}
+    changes: dict[str, Any] = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        key = key.strip()
+        if not sep or key not in kinds:
+            raise ConfigError(
+                f"--set expects KEY=VALUE with a strategy setting; got {pair!r}. "
+                f"Valid keys: {', '.join(sorted(kinds))}"
+            )
+        try:
+            changes[key] = _coerce(kinds[key], value.strip())
+        except ValueError as exc:
+            raise ConfigError(f"--set {key}: cannot read {value!r} as {kinds[key]}") from exc
+    return replace(strategy, **changes)
+
+
+def _coerce(kind: str, text: str) -> Any:
+    if kind == "bool":
+        if text.lower() in {"true", "1", "yes"}:
+            return True
+        if text.lower() in {"false", "0", "no"}:
+            return False
+        raise ValueError(text)
+    if kind == "int":
+        return int(text)
+    if kind == "float":
+        return float(text)
+    return text
+
+
 def load_config(path: Path) -> AppConfig:
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    stray = sorted(set(raw) - TOP_LEVEL_KEYS)
+    if stray:
+        raise ConfigError(
+            f"unknown top-level setting {stray[0]!r} in {path} ({SECTION_HINT}). "
+            f"Valid top-level names: {', '.join(sorted(TOP_LEVEL_KEYS))}"
+        )
     try:
         brokers = {
-            name: BrokerProfile(name=name, **data) for name, data in raw.get("brokers", {}).items()
+            name: _build(BrokerProfile, f"brokers.{name}", data, name=name)
+            for name, data in raw.get("brokers", {}).items()
         }
         hub_raw = raw.get("hub")
         return AppConfig(
             symbols=tuple(raw["symbols"]),
-            strategy=StrategyConfig(**raw.get("strategy", {})),
-            risk=RiskConfig(**raw.get("risk", {})),
+            strategy=_build(StrategyConfig, "strategy", raw.get("strategy", {})),
+            risk=_build(RiskConfig, "risk", raw.get("risk", {})),
             brokers=brokers,
             state_file=Path(raw.get("state_file", "seen_signals.json")),
-            hub=HubConfig(**hub_raw) if hub_raw else None,
-            backtest=BacktestConfig(**raw.get("backtest", {})),
+            hub=_build(HubConfig, "hub", hub_raw) if hub_raw else None,
+            backtest=_build(BacktestConfig, "backtest", raw.get("backtest", {})),
         )
     except (KeyError, TypeError) as exc:
         raise ConfigError(f"invalid config {path}: {exc}") from exc

@@ -24,6 +24,7 @@ max_zones = 3
 stop_buffer_pips = 2.0    # covers spread; raise it for wide-spread symbols
 rr = 2.0
 max_stop_pips = 80.0
+min_stop_pips = 0.0       # skip tiny stops: costs are fixed in pips, so they eat small stops
 
 [backtest]
 years = 2
@@ -33,6 +34,9 @@ default_spread_pips = 1.0     # used by --offline runs when spread_pips is not s
 max_hold_bars = 100           # close a trade at market after this many trigger-timeframe bars
 data_dir = "data"             # candles are cached here so reruns need no MT5
 trades_file = "backtest_trades.csv"
+experiments_file = "experiments.jsonl"  # one line per backtest; counts how many variants you tried
+max_gap_days = 5              # a data hole longer than this splits the history into separate runs
+holdout_months = 12           # newest 12 months stay hidden until --reveal-holdout (0 = off)
 
 [risk]
 balance = 1000.0

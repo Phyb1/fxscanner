@@ -9,7 +9,14 @@ from pathlib import Path
 
 from fxscanner.adapters.base import CandleSource, DataError
 from fxscanner.adapters.mt5 import MT5Source
-from fxscanner.config import AppConfig, ConfigError, HubConfig, RiskConfig, load_config
+from fxscanner.config import (
+    AppConfig,
+    ConfigError,
+    HubConfig,
+    RiskConfig,
+    apply_overrides,
+    load_config,
+)
 from fxscanner.core.sizing import position_size
 from fxscanner.models import Signal
 from fxscanner.publish.client import HubAuthError, HubClient
@@ -82,17 +89,19 @@ def build_publisher(hub: HubConfig | None) -> Publisher | None:
 
 
 def run_backtest_command(args: argparse.Namespace, cfg: AppConfig) -> int:
-    from fxscanner.backtest.data import csv_path, load_candles, save_candles
-    from fxscanner.backtest.engine import TIMEFRAME_SECONDS, CostModel, run_backtest
-    from fxscanner.backtest.report import format_report, save_trades
+    from fxscanner.backtest.data import csv_path, find_gaps, load_candles, save_candles
+    from fxscanner.backtest.engine import TIMEFRAME_SECONDS, CostModel, run_backtest_segmented
+    from fxscanner.backtest.experiments import count_variants, log_run, times_revealed
+    from fxscanner.backtest.report import compose_report, save_trades
     from fxscanner.core.sizing import pip_size
 
-    bt, strat = cfg.backtest, cfg.strategy
+    bt, strat = cfg.backtest, apply_overrides(cfg.strategy, args.overrides or [])
     symbols = tuple(args.symbols) if args.symbols else cfg.symbols
     years = args.years if args.years is not None else bt.years
     bars_per_year = {tf: 365.25 * 86400 * 5 / 7 / sec for tf, sec in TIMEFRAME_SECONDS.items()}
     ltf_count = int(bars_per_year[strat.ltf] * years) + 100
     htf_count = int(bars_per_year[strat.htf] * years) + 350  # extra for indicator warm-up
+    max_gap = int(bt.max_gap_days * 86400)
 
     source: MT5Source | None = None
     if not args.offline:
@@ -124,26 +133,61 @@ def run_backtest_command(args: argparse.Namespace, cfg: AppConfig) -> int:
                 spread = live
             else:
                 spread = bt.default_spread_pips * pip
-            costs = CostModel(spread=spread, slippage=bt.slippage_pips * pip)
             span_days = (ltf[-1].time - ltf[0].time) / 86400
-            spread_pips = spread / pip
             print(
                 f"{symbol}: {len(ltf)} {strat.ltf} bars ({span_days:.0f} days), "
-                f"spread {spread_pips:.1f} pips"
+                f"spread {spread / pip:.1f} pips"
             )
-            trades = run_backtest(symbol, htf, ltf, strat, pip, costs, bt.max_hold_bars)
-            all_trades.extend(trades)
+            if span_days < years * 365.25 * 0.9:
+                print(
+                    f"  note: the broker supplied less history than the {years:g} years asked for"
+                )
+            for before, after in find_gaps(ltf, max_gap):
+                missing = (after - before) / 86400
+                print(
+                    f"  WARNING: data hole of {missing:.0f} days "
+                    f"({_day(before)} to {_day(after)}); each side is tested separately"
+                )
+            costs = CostModel(spread=spread, slippage=bt.slippage_pips * pip)
+            all_trades += run_backtest_segmented(
+                symbol, htf, ltf, strat, pip, costs, bt.max_hold_bars, max_gap
+            )
             first_time = min(first_time or ltf[0].time, ltf[0].time)
             last_time = max(last_time, ltf[-1].time)
     finally:
         if source is not None:
             source.close()
-    months = (last_time - first_time) / 86400 / 30.44 if last_time > first_time else 0.0
+
+    spread_label = args.spread if args.spread is not None else bt.spread_pips
+    log_run(
+        bt.experiments_file,
+        strat,
+        spread_pips=spread_label,
+        symbols=list(symbols),
+        trades=len(all_trades),
+        revealed_holdout=bool(args.reveal_holdout),
+    )
     print()
-    print(format_report(all_trades, symbols, strat.rr, months))
+    print(
+        compose_report(
+            all_trades,
+            symbols,
+            strat.rr,
+            first_time,
+            last_time,
+            bt.holdout_months,
+            bool(args.reveal_holdout),
+            count_variants(bt.experiments_file),
+            times_revealed(bt.experiments_file),
+        )
+    )
     save_trades(bt.trades_file, all_trades)
     print(f"\ntrades saved to {bt.trades_file}")
     return 0
+
+
+def _day(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%d")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -161,6 +205,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument("--years", type=float, help="history length (default from config)")
     b.add_argument("--spread", type=float, help="fixed spread in pips (default: live from MT5)")
     b.add_argument("--symbols", nargs="+", help="override the configured symbols")
+    b.add_argument(
+        "--set",
+        dest="overrides",
+        nargs="+",
+        metavar="KEY=VALUE",
+        help="override strategy settings for this run, e.g. --set min_stop_pips=15",
+    )
+    b.add_argument(
+        "--reveal-holdout",
+        action="store_true",
+        help="show the locked recent period (do this once, at the very end)",
+    )
     args = parser.parse_args(argv)
 
     try:

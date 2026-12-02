@@ -4,6 +4,7 @@ import bisect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from fxscanner.backtest.data import htf_for_segment, split_at_gaps
 from fxscanner.config import StrategyConfig
 from fxscanner.core.rules import evaluate
 from fxscanner.models import Candle, Side, Signal
@@ -33,6 +34,8 @@ class Trade:
     r: float
     outcome: str  # "target" | "stop" | "timeout"
     bars: int
+    risk_pips: float = 0.0  # stop distance before costs
+    cost_r: float = 0.0  # spread plus slippage paid, as a fraction of the risk
 
 
 def simulate_trade(
@@ -71,6 +74,7 @@ def simulate_trade(
         exit_time, bars = c.time, n
         break
     r = (exit_price - fill) / risk if buy else (fill - exit_price) / risk
+    cost_price = costs.spread + costs.slippage * (2 if outcome == "stop" else 1)
     return Trade(
         symbol=signal.symbol,
         side=signal.side,
@@ -84,6 +88,8 @@ def simulate_trade(
         r=r,
         outcome=outcome,
         bars=bars,
+        risk_pips=signal.risk_pips,
+        cost_r=cost_price / risk,
     )
 
 
@@ -136,4 +142,25 @@ def run_backtest(
             continue
         trades.append(trade)
         busy_until = i + trade.bars
+    return trades
+
+
+DEFAULT_MAX_GAP_SECONDS = 5 * 86400
+
+
+def run_backtest_segmented(
+    symbol: str,
+    htf: Sequence[Candle],
+    ltf: Sequence[Candle],
+    cfg: StrategyConfig,
+    pip: float,
+    costs: CostModel,
+    max_hold: int = 100,
+    max_gap_seconds: int = DEFAULT_MAX_GAP_SECONDS,
+) -> list[Trade]:
+    """Backtest each contiguous stretch of data on its own, so holes never leak into signals."""
+    trades: list[Trade] = []
+    for segment in split_at_gaps(ltf, max_gap_seconds):
+        higher = htf_for_segment(htf, segment[-1].time, max_gap_seconds)
+        trades += run_backtest(symbol, higher, segment, cfg, pip, costs, max_hold)
     return trades
